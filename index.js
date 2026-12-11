@@ -1,5 +1,5 @@
 import { ctx, log, warn, st } from './src/env.js';
-import { initEngine, reinit, forceRun, getEngineState, syncFormatMark } from './src/engine.js';
+import { initEngine, reinit, forceRun, getEngineState, syncFormatMark, setTasksPaused, abortRunningTasks } from './src/engine.js';
 import { initCardWriter, startSession, endSession, getState as getCwState, composeFromChat } from './src/cardwriter.js';
 import { ensureOrb } from './src/orb.js';
 import { ensureQrBar } from './src/qrbar.js';
@@ -242,6 +242,7 @@ async function rubyCommandCallback(args, text) {
             const lines = [
                 `armed: ${es.armed}`,
                 `running: ${es.running}`,
+                `paused: ${es.paused}`,
                 `layer: ${es.layer}`,
                 `character: ${es.charName || 'none'}`,
                 `aiReplies: ${es.aiCount}`,
@@ -253,6 +254,17 @@ async function rubyCommandCallback(args, text) {
                 es.lastError ? `lastError: ${es.lastError}` : null,
             ].filter(Boolean);
             return lines.join(' | ');
+        }
+        if (sub === 'pause') {
+            setTasksPaused(true);
+            return 'auto tasks paused';
+        }
+        if (sub === 'resume') {
+            setTasksPaused(false);
+            return 'auto tasks resumed';
+        }
+        if (sub === 'stop' || sub === 'abort') {
+            return abortRunningTasks() ? 'aborting running tasks' : 'no running tasks';
         }
         if (sub === 'reload' || sub === 'reinit') {
             reinit();

@@ -332,6 +332,11 @@ function buildShellHtml() {
                                 </span>
                             </div>
                             <div id="ra_pure_manual_tip" class="tip" style="margin:0 0 8px;"></div>
+                            <div id="ra_task_control_bar" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;padding:8px 10px;border:1px solid rgba(196,30,58,0.22);border-radius:6px;background:rgba(196,30,58,0.03);">
+                                <button type="button" id="ra_toggle_pause" class="btn outline small">⏸ 暂停自动任务</button>
+                                <button type="button" id="ra_abort_running" class="btn red small" disabled>⏹ 中止当前任务</button>
+                                <span id="ra_pause_control_tip" style="font-size:12px;color:#888;"></span>
+                            </div>
                             <div id="ra_manual_buttons" style="display:flex;flex-wrap:wrap;gap:10px;"><span>加载中...</span></div>
                             <div style="margin-top:12px;padding:8px 10px;border:1.5px dashed #C41E3A;border-radius:6px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                                 <button id="ra_director_reset" class="btn red small">🧹 清除导演计划并重排</button>
@@ -1179,14 +1184,109 @@ async function renderStatus(layer, source) {
 
     el.innerHTML = `
         <span class="status-ok">✓ 系统就绪</span>（配置层：${layerText} · ${h(identity.name)}）<br>
-        ${engineLine}${es.running ? ' · <span style="color:#1E4B8E;">⚙️ 正在执行分析…</span>' : ''}<br>
+        ${engineLine}<span id="ra_status_runtime"></span><br>
         <span id="ra_status_counter" style="font-size:12px;color:#666;"></span><br>
-        ${bookLine}
+        ${bookLine}<button type="button" class="btn outline small ra-switch-chatbook-btn" style="margin-left:6px;padding:1px 8px;font-size:11px;">🔄 切换</button>
+        <div class="ra-chatbook-picker" style="display:none;margin-top:6px;gap:6px;align-items:center;flex-wrap:wrap;">
+            <select class="ra-chatbook-select" style="flex:1;min-width:160px;max-width:100%;font-size:12px;padding:3px 6px;"></select>
+            <button type="button" class="btn green small ra-chatbook-apply" style="padding:2px 10px;font-size:12px;">确定</button>
+            <button type="button" class="btn outline small ra-chatbook-cancel" style="padding:2px 8px;font-size:12px;">取消</button>
+        </div>
         ${es.lastError ? `<br><span class="status-err">上次错误：${h(es.lastError)}</span>` : ''}`;
 
+    syncStatusRuntime(es);
     renderStatusCounter(es);
+    syncTaskControlUi(es);
     const bookLink = el.querySelector('.ra-chat-book-link');
     if (bookLink) on(bookLink, 'click', () => openChatBook(chatBook));
+
+    const switchBtn = el.querySelector('.ra-switch-chatbook-btn');
+    const picker = el.querySelector('.ra-chatbook-picker');
+    const select = el.querySelector('.ra-chatbook-select');
+    const applyBtn = el.querySelector('.ra-chatbook-apply');
+    const cancelBtn = el.querySelector('.ra-chatbook-cancel');
+    if (switchBtn && picker && select) {
+        on(switchBtn, 'click', () => {
+            if (picker.style.display !== 'none') {
+                picker.style.display = 'none';
+                return;
+            }
+            const names = ctx()?.getWorldInfoNames?.() || [];
+            if (!Array.isArray(names) || names.length === 0) {
+                window.toastr?.warning?.('当前酒馆没有可选的世界书');
+                return;
+            }
+            select.innerHTML = '';
+            for (const name of names) {
+                const opt = document.createElement('option');
+                opt.value = name;
+                opt.textContent = name;
+                if (name === chatBook) opt.selected = true;
+                select.appendChild(opt);
+            }
+            picker.style.display = 'flex';
+        });
+    }
+    if (cancelBtn && picker) {
+        on(cancelBtn, 'click', () => { picker.style.display = 'none'; });
+    }
+    if (applyBtn && select && picker) {
+        on(applyBtn, 'click', async () => {
+            const selected = String(select.value || '').trim();
+            if (!selected) return;
+            try {
+                await worldbook.setChatBookName(selected);
+                window.toastr?.success?.(`已切换绑定聊天世界书：${selected}`);
+                picker.style.display = 'none';
+                const latest = config.resolveConfig();
+                await renderStatus(latest.layer, latest.source);
+                checkEntryStatus(latest.data);
+            } catch (e) {
+                window.toastr?.error?.(e?.message || '切换世界书失败', '', { timeOut: 6000 });
+            }
+        });
+    }
+}
+
+function syncStatusRuntime(es = engine.getEngineState()) {
+    const rt = $('ra_status_runtime');
+    if (!rt) return;
+    const parts = [];
+    if (es.paused) parts.push(' · <span class="status-warn">⏸ 自动任务已暂停</span>');
+    if (es.running) {
+        parts.push(` · <span style="color:#1E4B8E;">⚙️ 正在执行分析…</span> <button type="button" class="btn red small ra-inline-abort" style="margin-left:6px;padding:1px 8px;font-size:11px;"${es.aborting ? ' disabled' : ''}>${es.aborting ? '⏹ 正在中止…' : '⏹ 中止'}</button>`);
+    }
+    rt.innerHTML = parts.join('');
+    const inlineAbort = rt.querySelector('.ra-inline-abort');
+    if (inlineAbort) {
+        on(inlineAbort, 'click', () => engine.abortRunningTasks());
+    }
+}
+
+function syncTaskControlUi(es = engine.getEngineState()) {
+    const pauseBtn = $('ra_toggle_pause');
+    const abortBtn = $('ra_abort_running');
+    const tip = $('ra_pause_control_tip');
+    if (pauseBtn) {
+        pauseBtn.textContent = es.paused ? '▶ 恢复自动任务' : '⏸ 暂停自动任务';
+        pauseBtn.classList.toggle('green', !!es.paused);
+        pauseBtn.classList.toggle('outline', !es.paused);
+    }
+    if (abortBtn) {
+        abortBtn.disabled = !es.running || !!es.aborting;
+        abortBtn.textContent = es.aborting ? '⏹ 正在中止…' : '⏹ 中止当前任务';
+    }
+    if (tip) {
+        if (es.running) {
+            tip.textContent = es.aborting
+                ? '正在中止当前请求并停止后续任务…'
+                : '任务正在执行中，点击「中止当前任务」可立即中断请求与剩余队列';
+        } else if (es.paused) {
+            tip.textContent = '自动任务已暂停：新 AI 回复不会触发自动分析（手动执行仍可用）';
+        } else {
+            tip.textContent = '自动任务正常监听中；可随时暂停自动触发或在执行中中止任务';
+        }
+    }
 }
 
 function renderStatusCounter(es) {
@@ -1290,6 +1390,7 @@ function renderManualButtons(data, layer) {
     syncIgnoreLatestUi();
     syncEntryModeUi();
     syncSnapshotUi();
+    syncTaskControlUi();
     const preset = config.getActivePreset(data);
     const identity = config.getCharacterIdentity();
 
@@ -1352,6 +1453,11 @@ function renderSchedule(data, layer) {
     // 纯手动分析开启：自动调度暂停，时间表不再生效——醒目提示，避免对着表等触发
     if (config.getUi().pureManualRun) {
         el.innerHTML = '<span class="status-warn">⏸ 纯手动分析已开启：周期/导演自动更新已暂停——任务时间表暂不生效，分析只在「手动执行分析」按钮按下时执行</span>';
+        return;
+    }
+
+    if (config.getUi().tasksPaused) {
+        el.innerHTML = '<span class="status-warn">⏸ 自动任务已手动暂停：周期/导演自动更新暂不触发——点击「恢复自动任务」后从当下继续</span>';
         return;
     }
 
@@ -1771,6 +1877,17 @@ function wirePlayerSections() {
         window.toastr?.success?.(e.target.checked
             ? '已开启纯手动分析：周期/导演自动更新已暂停，分析只由你手动执行；关闭后从当下恢复自动调度'
             : '已关闭纯手动分析：周期/导演自动更新已恢复，手动执行回到补充模式（与自动流共享阅读进度）');
+    });
+    on($('ra_toggle_pause'), 'click', () => {
+        engine.toggleTasksPaused();
+        syncTaskControlUi();
+        syncStatusRuntime();
+        renderScheduleFromState();
+    });
+    on($('ra_abort_running'), 'click', () => {
+        engine.abortRunningTasks();
+        syncTaskControlUi();
+        syncStatusRuntime();
     });
     on($('ra_ignore_latest'), 'change', (e) => {
         config.saveUi({ ignoreLatestFloor: e.target.checked });
@@ -3593,6 +3710,8 @@ function wireDirectorControls() {
     });
     engine.onStateChange((es) => {
         renderStatusCounter(es);
+        syncStatusRuntime(es);
+        syncTaskControlUi(es);
         if (ui.directorViewActive) updateDirectorStatus();
         // 创作者时间线 + 玩家任务时间表都动态跟随导演计划
         renderCycleInfo();

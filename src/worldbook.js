@@ -240,6 +240,62 @@ export async function getExistingChatBookName() {
     }
 }
 
+/**
+ * 切换当前聊天绑定的世界书（Chat Lore）。
+ * 直接更新 chatMetadata 中的世界书绑定键并持久化，同时刷新前端与事件监听。
+ */
+export async function setChatBookName(bookName) {
+    const target = String(bookName || '').trim();
+    if (!target) throw new Error('请选择要绑定的世界书');
+
+    const c = ctx();
+    if (!c?.chatMetadata) throw new Error('当前聊天元数据不可用');
+
+    let metadataKey = 'world_info';
+    try {
+        const host = await import('/scripts/world-info.js');
+        if (host?.METADATA_KEY) metadataKey = host.METADATA_KEY;
+    } catch {
+        // 测试或无宿主页环境回落默认键名
+    }
+
+    const prev = c.chatMetadata[metadataKey];
+    if (prev === target) return target;
+
+    c.chatMetadata[metadataKey] = target;
+    try {
+        if (typeof c.saveMetadata === 'function') {
+            await c.saveMetadata();
+        } else if (typeof c.saveMetadataDebounced === 'function') {
+            await c.saveMetadataDebounced();
+        }
+    } catch (e) {
+        if (prev === undefined) delete c.chatMetadata[metadataKey];
+        else c.chatMetadata[metadataKey] = prev;
+        throw e;
+    }
+
+    try {
+        document.querySelector?.('.chat_lorebook_button')?.classList?.add?.('world_set');
+        if (typeof c.loadWorldInfo === 'function' && c.eventSource?.emit && c.eventTypes?.WORLDINFO_UPDATED) {
+            const bookData = await c.loadWorldInfo(target);
+            if (bookData) await c.eventSource.emit(c.eventTypes.WORLDINFO_UPDATED, target, bookData);
+        }
+        c.reloadWorldInfoEditor?.(target);
+    } catch (e) {
+        warn(`world book UI sync failed: ${e?.message || e}`);
+    }
+
+    try {
+        window.dispatchEvent(new CustomEvent('ruby:chatbooks-changed', {
+            detail: { book: target, source: 'rebind' },
+        }));
+    } catch { /* ignore */ }
+
+    log(`chat world book switched: ${prev || '(none)'} -> ${target}`);
+    return target;
+}
+
 let sanitizingFilters = false;
 
 /**

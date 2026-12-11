@@ -15,6 +15,7 @@ import { syncScriptMarkers } from './scripts/sex-combat-runtime.js';
 const state = {
     armed: false,
     running: false,
+    abortRequested: false,
     needTick: false,
     layer: 'unavailable',
     identity: null,
@@ -30,7 +31,25 @@ const state = {
 const listeners = new Set();
 let initialized = false;
 let tickTimer = null;
+let currentAbortController = null;
 const TICK_DELAY_MS = 1200;
+
+/**
+ * 写入前字数保护：上次内容非空且新内容严格少于上次字数的一半时，拒绝写入。
+ */
+export function checkWriteLengthGuard(prevContent, nextContent) {
+    const prevLen = String(prevContent ?? '').trim().length;
+    const nextLen = String(nextContent ?? '').trim().length;
+    if (prevLen > 0 && nextLen < prevLen / 2) {
+        return {
+            ok: false,
+            prevLen,
+            nextLen,
+            reason: `字数少于上一次的一半，已阻止写入（本次 ${nextLen} 字，上次 ${prevLen} 字）`,
+        };
+    }
+    return { ok: true, prevLen, nextLen, reason: '' };
+}
 
 export function onStateChange(fn) {
     listeners.add(fn);
@@ -86,6 +105,8 @@ export function getEngineState() {
     return {
         armed: state.armed,
         running: state.running,
+        aborting: !!state.abortRequested,
+        paused: !!config.getUi().tasksPaused,
         layer: state.layer,
         cycleLength: state.cycleLength,
         aiCount,
@@ -97,6 +118,47 @@ export function getEngineState() {
         lastRunSummary: state.lastRunSummary,
         director: directorStateSnapshot(),
     };
+}
+
+export function isTasksPaused() {
+    return !!config.getUi().tasksPaused;
+}
+
+export function setTasksPaused(paused) {
+    const next = !!paused;
+    config.saveUi({ tasksPaused: next });
+    if (next) {
+        if (tickTimer !== null) {
+            clearTimeout(tickTimer);
+            tickTimer = null;
+        }
+        state.needTick = false;
+        log('tasks paused: auto scheduling paused');
+        notify('info', '⏸ 已暂停自动执行任务');
+    } else {
+        const c = ctx();
+        if (c) state.baseline = reader.countAiReplies(c.chat);
+        log('tasks resumed: auto scheduling resumed from current floor');
+        notify('success', '▶ 已恢复自动执行任务');
+    }
+    emitState();
+    return next;
+}
+
+export function toggleTasksPaused() {
+    return setTasksPaused(!isTasksPaused());
+}
+
+export function abortRunningTasks() {
+    if (!state.running) return false;
+    state.abortRequested = true;
+    if (currentAbortController && !currentAbortController.signal.aborted) {
+        currentAbortController.abort('user_abort');
+    }
+    log('abort requested for running tasks');
+    notify('warning', '⏹ 正在中止当前执行中的任务…');
+    emitState();
+    return true;
 }
 
 function notify(kind, message, options = {}) {
@@ -594,6 +656,13 @@ async function tick() {
         return;
     }
 
+    if (config.getUi().tasksPaused) {
+        state.baseline = aiCount;
+        emitState();
+        log(`tasks paused: auto scheduling skipped at AI reply ${aiCount} (manual runs unaffected)`);
+        return;
+    }
+
     const preset = config.getActivePreset(data);
     const dirCfg = preset.director;
     // 仅手动任务（manualOnly）不参与导演激活判定——全部任务手动化时导演自动休眠
@@ -833,7 +902,7 @@ export async function forceRun(kind, taskId, options = {}) {
  * 成功后计划写入聊天元数据（tick 查表唤醒）+ 聊天世界书计划条目（保持关闭），并轮转近5周期历史。
  */
 async function runDirectorTask(d, ctxObj) {
-    const { cfgData, preset, charBook, chatBook, referencePool, referenceValues, providerSummary, customTags, apiCfg, genParams, chatIdAtStart, characterIdAtStart, metadataAtStart, groupIdAtStart, ignoreLatest } = ctxObj;
+    const { cfgData, preset, charBook, chatBook, referencePool, referenceValues, providerSummary, customTags, apiCfg, genParams, chatIdAtStart, characterIdAtStart, metadataAtStart, groupIdAtStart, ignoreLatest, signal } = ctxObj;
     const c = ctx();
     const dirCfg = d.config;
     const L = dirCfg.cycleLength;
@@ -842,6 +911,7 @@ async function runDirectorTask(d, ctxObj) {
         return latest?.chatMetadata === metadataAtStart && latest.characterId === characterIdAtStart
             && latest.groupId === groupIdAtStart && latest.getCurrentChatId?.() === chatIdAtStart;
     };
+    if (signal?.aborted) return { name: d.displayName, ok: false, aborted: true, reason: '已手动中止' };
     if (!isCurrentSession()) return { name: d.displayName, ok: false, reason: '聊天已切换' };
     const dmeta = ensureDirectorMeta(reader.countAiReplies(c.chat));
     if (!dmeta) throw new Error('聊天元数据不可用');
@@ -956,13 +1026,25 @@ async function runDirectorTask(d, ctxObj) {
     let gap = L;
     while (attempts < maxAttempts) {
         attempts++;
+        if (signal?.aborted) return { name: d.displayName, ok: false, aborted: true, reason: '已手动中止' };
         if (!isCurrentSession()) return { name: d.displayName, ok: false, reason: '聊天已切换' };
-        const result = await ai.callModel({
-            apiCfg: effApiCfg,
-            genParams,
-            messages,
-            taskLabel: `导演模式${attempts > 1 ? `(重试${attempts - 1})` : ''}`,
-        });
+        let result;
+        try {
+            result = await ai.callModel({
+                apiCfg: effApiCfg,
+                genParams,
+                messages,
+                taskLabel: `导演模式${attempts > 1 ? `(重试${attempts - 1})` : ''}`,
+                signal,
+            });
+        } catch (e) {
+            if (e?.name === 'UserAbortError' || signal?.aborted) {
+                log('director task aborted by user');
+                return { name: d.displayName, ok: false, aborted: true, reason: '已手动中止' };
+            }
+            throw e;
+        }
+        if (signal?.aborted) return { name: d.displayName, ok: false, aborted: true, reason: '已手动中止' };
         if (!isCurrentSession()) return { name: d.displayName, ok: false, reason: '聊天已切换' };
         parsed = director.parseDirectorSchedule(result, taskList);
         gap = dirCfg.aggressive && Number.isFinite(parsed.directorGap) && parsed.directorGap >= 2
@@ -990,7 +1072,10 @@ async function runDirectorTask(d, ctxObj) {
         return { name: d.displayName, ok: false, reason: lastReason };
     }
 
-    // 中途切换聊天/角色则丢弃结果
+    // 中途切换聊天/角色或手动中止则丢弃结果
+    if (signal?.aborted) {
+        return { name: d.displayName, ok: false, aborted: true, reason: '已手动中止' };
+    }
     if (!isCurrentSession()) {
         warn('director: chat changed during generation, plan discarded');
         return { name: d.displayName, ok: false, reason: '聊天已切换' };
@@ -1081,6 +1166,9 @@ export async function runPipeline(taskBatch) {
     const apiCfg = config.getApiConfig();
 
     state.running = true;
+    state.abortRequested = false;
+    currentAbortController = new AbortController();
+    const runSignal = currentAbortController.signal;
     emitState();
 
     let completedCount = 0;
@@ -1186,13 +1274,19 @@ export async function runPipeline(taskBatch) {
         const result = await runDirectorTask(taskBatch[0], {
             cfgData, preset, charBook, chatBook, referencePool, referenceValues,
             providerSummary, customTags, apiCfg, genParams, chatIdAtStart, characterIdAtStart,
-            metadataAtStart, groupIdAtStart, ignoreLatest,
+            metadataAtStart, groupIdAtStart, ignoreLatest, signal: runSignal,
         });
+        if (result?.aborted) {
+            state.lastRunAt = Date.now();
+            state.lastRunSummary = '导演排期已手动中止';
+            notify('warning', '⏹ 导演排期已手动中止', { timeOut: 5000 });
+        }
         if (result) runResults.push(result);
         return runResults; // forceRun 消费返回值做统计（.filter），裸 return 会抛 TypeError
     }
 
         for (let taskIndex = 0; taskIndex < taskBatch.length; taskIndex++) {
+            if (runSignal.aborted) break;
             const current = taskBatch[taskIndex];
             const taskConfig = current.config;
             const taskKey = current.type;
@@ -1366,7 +1460,12 @@ export async function runPipeline(taskBatch) {
 
                 notify('info', `🔄 ${taskDisplayName} 分析中... (${taskIndex + 1}/${taskBatch.length})`, { timeOut: 3000 });
                 const messages = buildMessages(taskDisplayName, promptTemplate, cfgData);
-                const result = await ai.callModel({ apiCfg, genParams, messages, taskLabel: taskDisplayName });
+                const result = await ai.callModel({ apiCfg, genParams, messages, taskLabel: taskDisplayName, signal: runSignal });
+                if (runSignal.aborted) {
+                    log(`task ${taskDisplayName} aborted after generation, discarding output`);
+                    runResults.push({ name: taskDisplayName, ok: false, aborted: true, reason: '已手动中止' });
+                    break;
+                }
 
                 // 外部审查器：接收到的回复先过机械清洗——约束库硬条件八股直接替换为空，再校验/写入
                 const sanitized = sanitizeReply(result);
@@ -1408,15 +1507,32 @@ export async function runPipeline(taskBatch) {
                     continue;
                 }
 
-                // 写入前快照：把输出条目当前内容（= 上一次分析结果）存入聊天元数据，
-                // 本次分析出错覆盖了好结果时，玩家可从面板「恢复上一层快照」一键回滚
+                // 写入前读旧内容：先做字数保护校验（少于上次一半则拒绝写入并报错），再保存快照
+                let prevContent = '';
                 try {
-                    const prevContent = await worldbook.readEntryContent(chatBook, outputKey);
-                    if (prevContent.trim()) {
-                        reader.saveLastOutputSnapshot({ outputKey, taskName: taskDisplayName, content: prevContent });
-                    }
+                    prevContent = await worldbook.readEntryContent(chatBook, outputKey);
                 } catch (snapErr) {
-                    warn(`snapshot before write failed (non-fatal): ${snapErr.message}`);
+                    warn(`read prevContent before write failed (non-fatal): ${snapErr.message}`);
+                }
+
+                const writeGuard = checkWriteLengthGuard(prevContent, reply);
+                if (!writeGuard.ok) {
+                    const errMsg = `${taskDisplayName}：${writeGuard.reason}`;
+                    state.lastError = errMsg;
+                    warn(errMsg);
+                    notify('error', `⛔ ${errMsg}`, { timeOut: 8000 });
+                    failedCount++;
+                    runResults.push({ name: taskDisplayName, ok: false, outputKey, reason: writeGuard.reason });
+                    emitState();
+                    continue;
+                }
+
+                if (prevContent.trim()) {
+                    try {
+                        reader.saveLastOutputSnapshot({ outputKey, taskName: taskDisplayName, content: prevContent });
+                    } catch (snapErr) {
+                        warn(`snapshot before write failed (non-fatal): ${snapErr.message}`);
+                    }
                 }
 
                 await worldbook.writeOutputEntry(chatBook, {
@@ -1451,6 +1567,11 @@ export async function runPipeline(taskBatch) {
                 log(`✅ ${taskDisplayName} done (bookmark at floor ${inc.endFloor})`);
 
             } catch (taskErr) {
+                if (taskErr?.name === 'UserAbortError' || runSignal.aborted) {
+                    log(`task ${taskDisplayName} aborted by user`);
+                    runResults.push({ name: taskDisplayName, ok: false, aborted: true, reason: '已手动中止' });
+                    break;
+                }
                 warn(`task ${taskDisplayName} failed: ${taskErr.message}`);
                 notify('error', `${taskDisplayName} 失败: ${taskErr.message}`, { timeOut: 6000 });
                 failedCount++;
@@ -1480,6 +1601,14 @@ export async function runPipeline(taskBatch) {
             }
         }
 
+        if (runSignal.aborted) {
+            state.lastRunAt = Date.now();
+            state.lastRunSummary = `已手动中止（已完成 ${completedCount}/${taskBatch.length}）`;
+            notify('warning', `⏹ ${state.lastRunSummary}`, { timeOut: 5000 });
+            log(`pipeline aborted: ${state.lastRunSummary}`);
+            return runResults;
+        }
+
         state.lastRunAt = Date.now();
         state.lastRunSummary = `${completedCount}/${taskBatch.length} 成功${failedCount > 0 ? `，${failedCount} 失败` : ''}`;
 
@@ -1498,12 +1627,16 @@ export async function runPipeline(taskBatch) {
         return runResults;
     } finally {
         state.running = false;
+        state.abortRequested = false;
+        currentAbortController = null;
         emitState();
         // 手动流/外部触发占用 running 期间到达的 tick 只置了 needTick 却无人消化——
         // pipeline 一结束就补一次调度检查（tick 自身路径 needTick 不会被这里置位，不会重复跑）
         if (state.needTick) {
             state.needTick = false;
-            scheduleTick();
+            if (!config.getUi().tasksPaused) {
+                scheduleTick();
+            }
         }
     }
 }

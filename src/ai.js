@@ -96,6 +96,29 @@ function friendlyError(err) {
     return msg || '未知错误';
 }
 
+export function createUserAbortError() {
+    const err = new Error('任务已手动中止');
+    err.name = 'UserAbortError';
+    return err;
+}
+
+function isUserAborted(err, externalSignal, localSignal) {
+    return err?.name === 'UserAbortError'
+        || !!externalSignal?.aborted
+        || localSignal?.reason === 'user_abort';
+}
+
+function linkAbortSignal(externalSignal, localController) {
+    if (!externalSignal) return () => {};
+    if (externalSignal.aborted) {
+        localController.abort('user_abort');
+        return () => {};
+    }
+    const onAbort = () => localController.abort('user_abort');
+    externalSignal.addEventListener('abort', onAbort, { once: true });
+    return () => externalSignal.removeEventListener('abort', onAbort);
+}
+
 export function buildGenerationPayload({ apiCfg, genParams, messages }) {
     const isDeepSeek = isDeepSeekUrl(apiCfg.url);
     const isOpenCodeGo = isOpenCodeGoUrl(apiCfg.url);
@@ -149,6 +172,7 @@ async function callViaTavernService({ apiCfg, genParams, messages, signal }) {
         ? service.createRequestData(buildGenerationPayload({ apiCfg, genParams, messages }))
         : buildGenerationPayload({ apiCfg, genParams, messages });
 
+    if (signal?.aborted) throw createUserAbortError();
     const result = await service.processRequest(payload, {}, true, signal);
 
     if (payload.stream) {
@@ -159,6 +183,7 @@ async function callViaTavernService({ apiCfg, genParams, messages, signal }) {
         let chunkCount = 0;
         let lastChunkDump = '';
         for await (const chunk of result()) {
+            if (signal?.aborted) throw createUserAbortError();
             chunkCount++;
             text = chunk.text || text;
             lastChunkDump = JSON.stringify(chunk)?.slice(0, 300) || String(chunk);
@@ -196,7 +221,8 @@ function extractContentFromResponse(data) {
  * forceNonStream: 强制非流式。非流式请求的上游错误会以 JSON {error:{message}}
  * 原样返回（而非流式的状态码透传），可拿到供应商的真实报错文本。
  */
-async function callViaBackendEndpoint({ apiCfg, genParams, messages, forceNonStream = false }) {
+async function callViaBackendEndpoint({ apiCfg, genParams, messages, forceNonStream = false, signal }) {
+    if (signal?.aborted) throw createUserAbortError();
     const c = ctx();
     if (!c || typeof c.getRequestHeaders !== 'function') throw new Error('SillyTavern context unavailable');
     const payload = buildGenerationPayload({ apiCfg, genParams, messages });
@@ -205,6 +231,7 @@ async function callViaBackendEndpoint({ apiCfg, genParams, messages, forceNonStr
     if (!payload.model) throw new Error('未配置模型名称');
 
     const controller = new AbortController();
+    const unlinkAbort = linkAbortSignal(signal, controller);
     const timer = setTimeout(() => controller.abort('timeout'), REQUEST_TIMEOUT_MS);
 
     try {
@@ -221,7 +248,7 @@ async function callViaBackendEndpoint({ apiCfg, genParams, messages, forceNonStr
         }
 
         if (payload.stream && response.body) {
-            return await readSseStream(response);
+            return await readSseStream(response, controller.signal);
         }
 
         const data = await response.json();
@@ -230,24 +257,36 @@ async function callViaBackendEndpoint({ apiCfg, genParams, messages, forceNonStr
         if (!text) throw new Error('API返回内容为空');
         return text;
     } catch (e) {
+        if (isUserAborted(e, signal, controller.signal)) {
+            throw createUserAbortError();
+        }
         if (e?.name === 'AbortError' || String(e?.message || e) === 'timeout') {
             throw new Error('API请求超时，请稍后重试');
         }
         throw new Error(friendlyError(e));
     } finally {
         clearTimeout(timer);
+        unlinkAbort();
     }
 }
 
-async function readSseStream(response) {
+async function readSseStream(response, signal) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     let result = '';
 
     while (true) {
+        if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            throw signal.reason === 'user_abort' ? createUserAbortError() : new Error('timeout');
+        }
         const { done, value } = await reader.read();
         if (done) break;
+        if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            throw signal.reason === 'user_abort' ? createUserAbortError() : new Error('timeout');
+        }
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
@@ -281,7 +320,8 @@ async function readSseStream(response) {
  * - 采样参数：quiet 调用默认继承当前预设的采样设置，这里通过官方 CHAT_COMPLETION_SETTINGS_READY
  *   事件钩子按 RUBY 配置覆写（引用比对确认只作用于本次请求，收到即摘除）。
  */
-async function callMainApi({ genParams, messages }) {
+async function callMainApi({ genParams, messages, signal }) {
+    if (signal?.aborted) throw createUserAbortError();
     const c = ctx();
     if (!c || typeof c.generateRaw !== 'function') throw new Error('generateRaw unavailable');
 
@@ -322,7 +362,21 @@ async function callMainApi({ genParams, messages }) {
     }
 
     try {
-        const text = await c.generateRaw(options);
+        let text;
+        if (signal) {
+            let onAbort = null;
+            const abortPromise = new Promise((_, reject) => {
+                onAbort = () => reject(createUserAbortError());
+                signal.addEventListener('abort', onAbort, { once: true });
+            });
+            try {
+                text = await Promise.race([c.generateRaw(options), abortPromise]);
+            } finally {
+                if (onAbort) signal.removeEventListener('abort', onAbort);
+            }
+        } else {
+            text = await c.generateRaw(options);
+        }
         if (!text || String(text).trim().length < 1) throw new Error('API返回内容为空');
         return String(text);
     } finally {
@@ -332,7 +386,8 @@ async function callMainApi({ genParams, messages }) {
 
 let providerNonStreamOnly = false;
 
-export async function callModel({ apiCfg, genParams, messages, taskLabel }) {
+export async function callModel({ apiCfg, genParams, messages, taskLabel, signal }) {
+    if (signal?.aborted) throw createUserAbortError();
     const viaMain = apiCfg.provider !== 'custom';
     // 载荷摘要：每次调用都打印消息数/角色序列/总字符数——任务与导演同通道并排对照，
     // 空返回时直接比对两边载荷差异，不再靠猜
@@ -342,10 +397,11 @@ export async function callModel({ apiCfg, genParams, messages, taskLabel }) {
     log(`AI call: ${taskLabel || 'task'} | channel=${viaMain ? 'tavern generateRaw quiet (主通道，绕过预设注入)' : 'tavern ChatCompletionService (自定义端点)'} | url=${viaMain ? '-' : (apiCfg.url || '未配置')} | model=${viaMain ? '当前酒馆连接' : (apiCfg.model || '未设置')} | stream=${viaMain ? '(主通道自身)' : (apiCfg.stream !== false)} | payload=${payloadSummary}`);
 
     if (viaMain) {
-        return callMainApi({ genParams, messages });
+        return callMainApi({ genParams, messages, signal });
     }
 
     const controller = new AbortController();
+    const unlinkAbort = linkAbortSignal(signal, controller);
     const timer = setTimeout(() => controller.abort('timeout'), REQUEST_TIMEOUT_MS);
     try {
         const effectiveStream = !providerNonStreamOnly && apiCfg.stream !== false;
@@ -353,8 +409,11 @@ export async function callModel({ apiCfg, genParams, messages, taskLabel }) {
             const text = await callViaTavernService({ apiCfg: { ...apiCfg, stream: effectiveStream }, genParams, messages, signal: controller.signal });
             if (text !== null) return text;
             warn('ChatCompletionService unavailable, falling back to backend endpoint request');
-            return await callViaBackendEndpoint({ apiCfg: { ...apiCfg, stream: effectiveStream }, genParams, messages });
+            return await callViaBackendEndpoint({ apiCfg: { ...apiCfg, stream: effectiveStream }, genParams, messages, signal: controller.signal });
         } catch (e) {
+            if (isUserAborted(e, signal, controller.signal)) {
+                throw createUserAbortError();
+            }
             const msg = String(e?.message || e || '');
             // 两类「流式建立失败」自动降级为非流式重试一次：
             // ① 上游拒绝流式（"Got response status NNN"）——官方服务的流式路径会丢弃上游错误体
@@ -367,7 +426,7 @@ export async function callModel({ apiCfg, genParams, messages, taskLabel }) {
             // 不做任何独立的降级/切换设计（此重试属"流式根本没建立成功"的例外场景）。
             if (/^Got response status/.test(msg) || msg.includes('Cannot pipe a locked stream')) {
                 warn(`streaming setup rejected (${msg}); retrying without stream`);
-                const text = await callViaBackendEndpoint({ apiCfg, genParams, messages, forceNonStream: true });
+                const text = await callViaBackendEndpoint({ apiCfg, genParams, messages, forceNonStream: true, signal: controller.signal });
                 if (apiCfg.stream !== false && !providerNonStreamOnly) {
                     providerNonStreamOnly = true;
                     warn('streaming unavailable this session (provider rejected or stream locked by another extension); remaining calls will skip streaming');
@@ -377,12 +436,16 @@ export async function callModel({ apiCfg, genParams, messages, taskLabel }) {
             throw e instanceof Error ? e : new Error(msg);
         }
     } catch (e) {
+        if (isUserAborted(e, signal, controller.signal)) {
+            throw createUserAbortError();
+        }
         if (e?.name === 'AbortError' || String(e?.message || e) === 'timeout') {
             throw new Error('API请求超时，请稍后重试');
         }
         throw new Error(friendlyError(e));
     } finally {
         clearTimeout(timer);
+        unlinkAbort();
     }
 }
 
